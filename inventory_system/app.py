@@ -1,0 +1,366 @@
+import sqlite3
+import os
+import json
+import numpy as np
+from datetime import datetime, timedelta
+from flask import Flask, render_template, jsonify, request, g
+from inventory_system.database import init_db, add_item, get_item, get_all_items
+from inventory_system.models import InventoryItem
+from inventory_system.forecast import forecast_demand, forecast_next
+from inventory_system.control import economic_order_quantity, safety_stock, reorder_point
+from inventory_system.simulation import generate_random_demand, generate_lead_times, simulate_inventory
+
+app = Flask(__name__, template_folder='templates')
+app.config['JSON_SORT_KEYS'] = False
+
+DB_PATH = 'inventory.db'
+
+# Warehouses in the system
+WAREHOUSES = {
+    'WH-001': {'name': 'Primary Warehouse', 'location': 'New York', 'capacity': 50000},
+    'WH-002': {'name': 'Distribution Center', 'location': 'Chicago', 'capacity': 30000},
+    'WH-003': {'name': 'Regional Hub', 'location': 'Houston', 'capacity': 25000},
+}
+
+# Operational Scenarios
+SCENARIOS = {
+    'normal': {'demand_volatility': 0.15, 'lead_time_var': 0.1, 'description': 'Normal Operations'},
+    'demand_surge': {'demand_volatility': 0.35, 'lead_time_var': 0.1, 'description': 'High Demand Period'},
+    'supplier_delay': {'demand_volatility': 0.15, 'lead_time_var': 0.4, 'description': 'Supplier Delays'},
+    'crisis': {'demand_volatility': 0.5, 'lead_time_var': 0.5, 'description': 'Supply Chain Crisis'},
+}
+
+def init_db_file():
+    """Initialize database with sample data"""
+    if not os.path.exists(DB_PATH):
+        conn = init_db(DB_PATH)
+        
+        SAMPLE_ITEMS = [
+            {
+                'item_code': 'RM-STEEL-001',
+                'description': 'Steel Coil - 2mm Thickness',
+                'unit_cost': 450.0,
+                'annual_demand': 48000.0,
+                'holding_cost_rate': 0.22,
+                'order_cost': 250.0,
+                'lead_time_days': 14.0,
+                'current_stock': 1200,
+            },
+            {
+                'item_code': 'RM-PLASTIC-002',
+                'description': 'High-Density Polyethylene Pellets',
+                'unit_cost': 1.25,
+                'annual_demand': 120000.0,
+                'holding_cost_rate': 0.25,
+                'order_cost': 180.0,
+                'lead_time_days': 10.0,
+                'current_stock': 8500,
+            },
+            {
+                'item_code': 'RM-RUBBER-003',
+                'description': 'Natural Rubber Compound',
+                'unit_cost': 3.50,
+                'annual_demand': 72000.0,
+                'holding_cost_rate': 0.24,
+                'order_cost': 200.0,
+                'lead_time_days': 21.0,
+                'current_stock': 2800,
+            },
+            {
+                'item_code': 'COMP-BEARING-004',
+                'description': 'Precision Ball Bearings',
+                'unit_cost': 28.75,
+                'annual_demand': 36000.0,
+                'holding_cost_rate': 0.20,
+                'order_cost': 300.0,
+                'lead_time_days': 12.0,
+                'current_stock': 900,
+            },
+            {
+                'item_code': 'COMP-MOTOR-005',
+                'description': 'Electric Motor Assembly 5kW',
+                'unit_cost': 245.50,
+                'annual_demand': 18000.0,
+                'holding_cost_rate': 0.18,
+                'order_cost': 400.0,
+                'lead_time_days': 16.0,
+                'current_stock': 280,
+            },
+            {
+                'item_code': 'PKG-BOX-006',
+                'description': 'Corrugated Shipping Boxes',
+                'unit_cost': 0.85,
+                'annual_demand': 240000.0,
+                'holding_cost_rate': 0.30,
+                'order_cost': 120.0,
+                'lead_time_days': 7.0,
+                'current_stock': 15000,
+            },
+        ]
+        
+        for item_data in SAMPLE_ITEMS:
+            item = InventoryItem(**item_data)
+            item.order_quantity = int(round(economic_order_quantity(
+                item.annual_demand, item.order_cost, item.holding_cost_rate, item.unit_cost
+            )))
+            item.safety_stock = round(safety_stock(std_dev_demand=50.0, lead_time_days=item.lead_time_days), 1)
+            item.reorder_point = round(reorder_point(
+                item.annual_demand / 365.0, item.lead_time_days, item.safety_stock
+            ), 1)
+            add_item(conn, item)
+        conn.close()
+
+def get_db():
+    """Get database connection for current request"""
+    db = getattr(g, '_database', None)
+    if db is None:
+        db = g._database = sqlite3.connect(DB_PATH, check_same_thread=False)
+    return db
+
+@app.teardown_appcontext
+def close_connection(exception):
+    db = getattr(g, '_database', None)
+    if db is not None:
+        db.close()
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+@app.route('/api/warehouses')
+def get_warehouses():
+    """Get all warehouse information"""
+    return jsonify({
+        'warehouses': [
+            {
+                'code': code,
+                'name': info['name'],
+                'location': info['location'],
+                'capacity': info['capacity'],
+                'utilization': np.random.randint(45, 85)
+            }
+            for code, info in WAREHOUSES.items()
+        ]
+    })
+
+@app.route('/api/items')
+def get_inventory_items():
+    """Get all inventory items with analytics"""
+    db = get_db()
+    items = get_all_items(db)
+    return jsonify([{
+        'item_code': item.item_code,
+        'description': item.description,
+        'unit_cost': item.unit_cost,
+        'annual_demand': item.annual_demand,
+        'current_stock': item.current_stock,
+        'order_quantity': item.order_quantity,
+        'safety_stock': item.safety_stock,
+        'reorder_point': item.reorder_point,
+        'lead_time_days': item.lead_time_days,
+        'holding_cost_rate': item.holding_cost_rate,
+        'order_cost': item.order_cost,
+        'status': 'CRITICAL' if item.current_stock < item.reorder_point else ('WARNING' if item.current_stock < item.reorder_point * 1.5 else 'NORMAL'),
+        'stock_percentage': round((item.current_stock / (item.reorder_point * 3)) * 100, 1) if item.reorder_point > 0 else 0,
+    } for item in items])
+
+@app.route('/api/item/<item_code>')
+def get_item_details(item_code):
+    """Get detailed analytics for a specific item"""
+    db = get_db()
+    item = get_item(db, item_code)
+    if not item:
+        return jsonify({'error': 'Item not found'}), 404
+    
+    # Calculations
+    daily_demand = item.annual_demand / 365.0
+    total_inventory_cost = (item.order_quantity / 2 * item.unit_cost * item.holding_cost_rate) + (item.annual_demand / item.order_quantity * item.order_cost)
+    holding_cost = (item.order_quantity / 2) * item.unit_cost * item.holding_cost_rate
+    ordering_cost = (item.annual_demand / item.order_quantity) * item.order_cost
+    
+    # Generate demand history
+    demand_history = generate_random_demand(periods=30, base_demand=int(daily_demand), volatility=0.25)
+    lead_times = generate_lead_times(periods=30, base_lead=int(item.lead_time_days), variability=0.2)
+    
+    # Forecasting
+    forecast = forecast_next(demand_history[-5:], method='moving_average', window=3)
+    demand_forecast = forecast_demand(demand_history, periods=30, method='exponential_smoothing', alpha=0.2)
+    
+    # Simulation
+    result = simulate_inventory(db, item_code, demand_history, lead_times, initial_stock=item.current_stock)
+    
+    # Calculate advanced metrics
+    stock_turnover = item.annual_demand / ((item.current_stock + item.reorder_point) / 2)
+    cycle_time = 365 / stock_turnover if stock_turnover > 0 else 0
+    
+    return jsonify({
+        'item_code': item.item_code,
+        'description': item.description,
+        'unit_cost': item.unit_cost,
+        'annual_demand': item.annual_demand,
+        'daily_demand': round(daily_demand, 2),
+        'current_stock': item.current_stock,
+        'lead_time_days': item.lead_time_days,
+        'calculations': {
+            'eoq': item.order_quantity,
+            'reorder_point': round(item.reorder_point, 2),
+            'safety_stock': item.safety_stock,
+            'total_inventory_cost': round(total_inventory_cost, 2),
+            'holding_cost': round(holding_cost, 2),
+            'ordering_cost': round(ordering_cost, 2),
+            'stock_turnover': round(stock_turnover, 2),
+            'cycle_time_days': round(cycle_time, 1),
+        },
+        'forecasting': {
+            'next_period': round(forecast, 1),
+            'forecast_30_days': [round(v, 1) for v in demand_forecast[:30]],
+        },
+        'simulation': {
+            'total_periods': result.total_periods,
+            'total_demand': result.total_demand,
+            'stockouts': result.total_stockouts,
+            'stockout_percentage': round((result.total_stockouts / result.total_demand * 100), 2) if result.total_demand > 0 else 0,
+            'fill_rate': round(result.fill_rate * 100, 2),
+            'service_level': round(result.service_level * 100, 2),
+            'average_inventory': round(result.average_inventory, 1),
+            'orders_placed': result.orders_placed,
+            'inventory_days': round(result.average_inventory / daily_demand, 1) if daily_demand > 0 else 0,
+        },
+        'status': 'CRITICAL' if item.current_stock < item.reorder_point else ('WARNING' if item.current_stock < item.reorder_point * 1.5 else 'NORMAL'),
+    })
+
+@app.route('/api/dashboard')
+def dashboard():
+    """Get comprehensive dashboard data"""
+    db = get_db()
+    items = get_all_items(db)
+    
+    total_items = len(items)
+    total_stock = sum(item.current_stock for item in items)
+    total_value = sum(item.current_stock * item.unit_cost for item in items)
+    critical_items = sum(1 for item in items if item.current_stock < item.reorder_point)
+    
+    # Calculate total annual demand
+    total_annual_demand = sum(item.annual_demand for item in items)
+    
+    # Calculate average service level
+    avg_service_level = 0
+    for item in items:
+        demand_history = generate_random_demand(periods=30, base_demand=int(item.annual_demand/365), volatility=0.15)
+        lead_times = generate_lead_times(periods=30, base_lead=int(item.lead_time_days), variability=0.1)
+        result = simulate_inventory(db, item.item_code, demand_history, lead_times, initial_stock=item.current_stock)
+        avg_service_level += result.service_level
+    
+    avg_service_level = round((avg_service_level / total_items * 100) if total_items > 0 else 0, 2)
+    
+    return jsonify({
+        'summary': {
+            'total_items': total_items,
+            'total_units': total_stock,
+            'total_value': round(total_value, 2),
+            'critical_items': critical_items,
+            'annual_demand': total_annual_demand,
+            'avg_service_level': avg_service_level,
+        },
+        'items': [{
+            'item_code': item.item_code,
+            'description': item.description,
+            'current_stock': item.current_stock,
+            'reorder_point': item.reorder_point,
+            'safety_stock': item.safety_stock,
+            'unit_cost': item.unit_cost,
+            'stock_value': round(item.current_stock * item.unit_cost, 2),
+            'status': 'CRITICAL' if item.current_stock < item.reorder_point else ('WARNING' if item.current_stock < item.reorder_point * 1.5 else 'NORMAL')
+        } for item in items],
+        'warehouses': list(WAREHOUSES.keys()),
+    })
+
+@app.route('/api/scenarios')
+def get_scenarios():
+    """Get available operational scenarios"""
+    return jsonify({
+        'scenarios': [
+            {'id': key, 'name': value['description'], 'volatility': value['demand_volatility']}
+            for key, value in SCENARIOS.items()
+        ]
+    })
+
+@app.route('/api/scenario/<scenario_id>/<item_code>')
+def run_scenario(scenario_id, item_code):
+    """Run simulation for a specific scenario"""
+    if scenario_id not in SCENARIOS:
+        return jsonify({'error': 'Invalid scenario'}), 404
+    
+    db = get_db()
+    item = get_item(db, item_code)
+    if not item:
+        return jsonify({'error': 'Item not found'}), 404
+    
+    scenario = SCENARIOS[scenario_id]
+    
+    # Generate demand with scenario parameters
+    daily_demand = item.annual_demand / 365.0
+    demand_history = generate_random_demand(
+        periods=90,
+        base_demand=int(daily_demand),
+        volatility=scenario['demand_volatility']
+    )
+    lead_times = generate_lead_times(
+        periods=90,
+        base_lead=int(item.lead_time_days),
+        variability=scenario['lead_time_var']
+    )
+    
+    # Run simulation
+    result = simulate_inventory(db, item_code, demand_history, lead_times, initial_stock=item.current_stock)
+    
+    # Calculate metrics
+    total_cost = (item.order_quantity / 2 * item.unit_cost * item.holding_cost_rate) + (sum(demand_history) / item.order_quantity * item.order_cost)
+    
+    return jsonify({
+        'scenario': scenario_id,
+        'scenario_name': scenario['description'],
+        'item_code': item.item_code,
+        'item_description': item.description,
+        'results': {
+            'total_periods': result.total_periods,
+            'total_demand': result.total_demand,
+            'stockouts': result.total_stockouts,
+            'stockout_rate': round((result.total_stockouts / result.total_demand * 100) if result.total_demand > 0 else 0, 2),
+            'fill_rate': round(result.fill_rate * 100, 2),
+            'service_level': round(result.service_level * 100, 2),
+            'average_inventory': round(result.average_inventory, 1),
+            'orders_placed': result.orders_placed,
+            'total_cost': round(total_cost, 2),
+            'cost_per_unit': round(total_cost / result.total_demand, 2) if result.total_demand > 0 else 0,
+        }
+    })
+
+@app.route('/api/compare-items')
+def compare_items():
+    """Compare multiple items performance"""
+    db = get_db()
+    items = get_all_items(db)
+    
+    comparison_data = []
+    for item in items:
+        daily_demand = item.annual_demand / 365.0
+        demand_history = generate_random_demand(periods=30, base_demand=int(daily_demand), volatility=0.15)
+        lead_times = generate_lead_times(periods=30, base_lead=int(item.lead_time_days), variability=0.1)
+        result = simulate_inventory(db, item.item_code, demand_history, lead_times, initial_stock=item.current_stock)
+        
+        comparison_data.append({
+            'item_code': item.item_code,
+            'description': item.description,
+            'eoq': item.order_quantity,
+            'service_level': round(result.service_level * 100, 2),
+            'fill_rate': round(result.fill_rate * 100, 2),
+            'inventory_turnover': round(item.annual_demand / ((item.current_stock + item.reorder_point) / 2), 2),
+            'stock_value': round(item.current_stock * item.unit_cost, 2),
+        })
+    
+    return jsonify({'comparison': comparison_data})
+
+if __name__ == '__main__':
+    init_db_file()
+    app.run(debug=True, host='0.0.0.0', port=5000)
