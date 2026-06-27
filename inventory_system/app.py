@@ -4,8 +4,17 @@ import json
 import numpy as np
 from datetime import datetime, timedelta
 from flask import Flask, render_template, jsonify, request, g
-from inventory_system.database import init_db, add_item, get_item, get_all_items
-from inventory_system.models import InventoryItem
+from inventory_system.database import (
+    init_db,
+    add_item,
+    get_item,
+    get_all_items,
+    update_stock,
+    record_event,
+    get_recent_events,
+    delete_item,
+)
+from inventory_system.models import InventoryEvent, InventoryItem
 from inventory_system.forecast import forecast_demand, forecast_next
 from inventory_system.control import economic_order_quantity, safety_stock, reorder_point
 from inventory_system.simulation import generate_random_demand, generate_lead_times, simulate_inventory
@@ -164,6 +173,145 @@ def get_inventory_items():
         'stock_percentage': round((item.current_stock / (item.reorder_point * 3)) * 100, 1) if item.reorder_point > 0 else 0,
     } for item in items])
 
+@app.route('/api/items', methods=['POST'])
+def create_inventory_item():
+    """Create or update an inventory item."""
+    data = request.get_json(silent=True) or {}
+    required_fields = [
+        'item_code',
+        'description',
+        'unit_cost',
+        'annual_demand',
+        'holding_cost_rate',
+        'order_cost',
+        'lead_time_days',
+        'current_stock',
+    ]
+
+    missing_fields = [field for field in required_fields if data.get(field) in (None, '')]
+    if missing_fields:
+        return jsonify({'error': f"Missing required fields: {', '.join(missing_fields)}"}), 400
+
+    try:
+        item = InventoryItem(
+            item_code=str(data['item_code']).strip().upper(),
+            description=str(data['description']).strip(),
+            unit_cost=float(data['unit_cost']),
+            annual_demand=float(data['annual_demand']),
+            holding_cost_rate=float(data['holding_cost_rate']),
+            order_cost=float(data['order_cost']),
+            lead_time_days=float(data['lead_time_days']),
+            current_stock=int(data['current_stock']),
+        )
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Please enter valid numbers for cost, demand, lead time, and stock.'}), 400
+
+    if not item.item_code or not item.description:
+        return jsonify({'error': 'Item code and description are required.'}), 400
+
+    if any(value < 0 for value in [
+        item.unit_cost,
+        item.annual_demand,
+        item.holding_cost_rate,
+        item.order_cost,
+        item.lead_time_days,
+        item.current_stock,
+    ]):
+        return jsonify({'error': 'Numeric values cannot be negative.'}), 400
+
+    item.order_quantity = int(round(economic_order_quantity(
+        item.annual_demand,
+        item.order_cost,
+        item.holding_cost_rate,
+        item.unit_cost,
+    )))
+    daily_demand = item.annual_demand / 365.0
+    demand_std_dev = max(daily_demand * 0.25, 1.0)
+    item.safety_stock = round(safety_stock(demand_std_dev, item.lead_time_days), 1)
+    item.reorder_point = round(reorder_point(daily_demand, item.lead_time_days, item.safety_stock), 1)
+
+    db = get_db()
+    add_item(db, item)
+
+    return jsonify({
+        'message': 'Item saved successfully',
+        'item': {
+            'item_code': item.item_code,
+            'description': item.description,
+            'current_stock': item.current_stock,
+            'order_quantity': item.order_quantity,
+            'safety_stock': item.safety_stock,
+            'reorder_point': item.reorder_point,
+        },
+    }), 201
+
+@app.route('/api/item/<item_code>/stock', methods=['POST'])
+def adjust_item_stock(item_code):
+    """Receive or issue stock for an existing item."""
+    data = request.get_json(silent=True) or {}
+    movement_type = str(data.get('movement_type', '')).strip().lower()
+    note = str(data.get('note', '')).strip()
+
+    try:
+        quantity = int(data.get('quantity', 0))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Quantity must be a whole number.'}), 400
+
+    if movement_type not in {'receive', 'issue'}:
+        return jsonify({'error': 'Movement type must be receive or issue.'}), 400
+    if quantity <= 0:
+        return jsonify({'error': 'Quantity must be greater than zero.'}), 400
+
+    db = get_db()
+    item = get_item(db, item_code)
+    if not item:
+        return jsonify({'error': 'Item not found'}), 404
+
+    if movement_type == 'issue' and quantity > item.current_stock:
+        return jsonify({'error': 'Cannot issue more than the current stock.'}), 400
+
+    new_stock = item.current_stock + quantity if movement_type == 'receive' else item.current_stock - quantity
+    update_stock(db, item.item_code, new_stock)
+    record_event(db, InventoryEvent(
+        event_day=int(datetime.now().timestamp()),
+        item_code=item.item_code,
+        quantity=quantity,
+        event_type=movement_type,
+        note=note or ('Stock received' if movement_type == 'receive' else 'Stock issued'),
+    ))
+
+    return jsonify({
+        'message': 'Stock updated successfully',
+        'item_code': item.item_code,
+        'current_stock': new_stock,
+    })
+
+@app.route('/api/item/<item_code>', methods=['DELETE'])
+def delete_inventory_item(item_code):
+    """Delete an item and related movement records."""
+    db = get_db()
+    item = get_item(db, item_code)
+    if not item:
+        return jsonify({'error': 'Item not found'}), 404
+
+    delete_item(db, item.item_code)
+    return jsonify({'message': f'{item.item_code} deleted successfully'})
+
+@app.route('/api/events')
+def inventory_events():
+    """Get recent stock movement records."""
+    db = get_db()
+    events = get_recent_events(db, limit=25)
+    return jsonify({
+        'events': [{
+            'event_day': datetime.fromtimestamp(event.event_day).strftime('%Y-%m-%d %H:%M'),
+            'item_code': event.item_code,
+            'quantity': event.quantity,
+            'event_type': event.event_type,
+            'note': event.note,
+        } for event in events]
+    })
+
 @app.route('/api/item/<item_code>')
 def get_item_details(item_code):
     """Get detailed analytics for a specific item"""
@@ -174,9 +322,10 @@ def get_item_details(item_code):
     
     # Calculations
     daily_demand = item.annual_demand / 365.0
-    total_inventory_cost = (item.order_quantity / 2 * item.unit_cost * item.holding_cost_rate) + (item.annual_demand / item.order_quantity * item.order_cost)
+    ordering_cycles = item.annual_demand / item.order_quantity if item.order_quantity else 0
+    total_inventory_cost = (item.order_quantity / 2 * item.unit_cost * item.holding_cost_rate) + (ordering_cycles * item.order_cost)
     holding_cost = (item.order_quantity / 2) * item.unit_cost * item.holding_cost_rate
-    ordering_cost = (item.annual_demand / item.order_quantity) * item.order_cost
+    ordering_cost = ordering_cycles * item.order_cost
     
     # Generate demand history
     demand_history = generate_random_demand(periods=30, base_demand=int(daily_demand), volatility=0.25)
@@ -355,7 +504,7 @@ def compare_items():
             'eoq': item.order_quantity,
             'service_level': round(result.service_level * 100, 2),
             'fill_rate': round(result.fill_rate * 100, 2),
-            'inventory_turnover': round(item.annual_demand / ((item.current_stock + item.reorder_point) / 2), 2),
+            'inventory_turnover': round(item.annual_demand / ((item.current_stock + item.reorder_point) / 2), 2) if (item.current_stock + item.reorder_point) else 0,
             'stock_value': round(item.current_stock * item.unit_cost, 2),
         })
     

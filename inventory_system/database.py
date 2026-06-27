@@ -114,12 +114,41 @@ def update_stock(conn: sqlite3.Connection, item_code: str, quantity: int) -> Non
     conn.commit()
 
 
+def delete_item(conn: sqlite3.Connection, item_code: str) -> None:
+    conn.execute('DELETE FROM inventory_events WHERE item_code = ?', (item_code,))
+    conn.execute('DELETE FROM purchase_orders WHERE item_code = ?', (item_code,))
+    conn.execute('DELETE FROM items WHERE item_code = ?', (item_code,))
+    conn.commit()
+
+
 def record_event(conn: sqlite3.Connection, event: InventoryEvent) -> None:
     conn.execute(
         'INSERT INTO inventory_events (event_day, item_code, quantity, event_type, note) VALUES (?, ?, ?, ?, ?)',
         (event.event_day, event.item_code, event.quantity, event.event_type, event.note),
     )
     conn.commit()
+
+
+def get_recent_events(conn: sqlite3.Connection, limit: int = 20) -> List[InventoryEvent]:
+    rows = conn.execute(
+        '''
+        SELECT event_day, item_code, quantity, event_type, note
+        FROM inventory_events
+        ORDER BY event_id DESC
+        LIMIT ?
+        ''',
+        (limit,),
+    ).fetchall()
+    return [
+        InventoryEvent(
+            event_day=row[0],
+            item_code=row[1],
+            quantity=row[2],
+            event_type=row[3],
+            note=row[4],
+        )
+        for row in rows
+    ]
 
 
 def create_purchase_order(conn: sqlite3.Connection, order: PurchaseOrder) -> int:

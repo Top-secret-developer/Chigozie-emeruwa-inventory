@@ -1,7 +1,7 @@
 import random
 from typing import List, Tuple
 from .control import reorder_point, reorder_quantity, safety_stock
-from .database import create_purchase_order, receive_orders, record_event, update_stock, get_item
+from .database import get_item
 from .models import InventoryItem, InventoryPolicy, SimulationResult
 
 
@@ -27,7 +27,6 @@ def simulate_inventory(conn, item_code: str, demand_pattern: List[int], lead_tim
 
     current_stock = initial_stock
     item.current_stock = current_stock
-    update_stock(conn, item_code, current_stock)
 
     std_dev = max(1.0, sum((d - (sum(demand_pattern) / len(demand_pattern))) ** 2 for d in demand_pattern) / len(demand_pattern)) ** 0.5
     policy = initialize_policy(item, std_dev)
@@ -43,11 +42,10 @@ def simulate_inventory(conn, item_code: str, demand_pattern: List[int], lead_tim
         demand = demand_pattern[day]
         total_demand += demand
 
-        # receive any due purchase orders
-        arrivals = receive_orders(conn, day)
+        arrivals = [order for order in pending_orders if order['arrival_day'] == day]
         for order in arrivals:
-            current_stock += order.quantity
-            record_event(conn, type('obj', (), {'event_day': day, 'item_code': item_code, 'quantity': order.quantity, 'event_type': 'receipt', 'note': f'Order {order.order_id} received'}))
+            current_stock += order['quantity']
+        pending_orders = [order for order in pending_orders if order['arrival_day'] != day]
 
         # fulfill demand
         if current_stock >= demand:
@@ -57,8 +55,6 @@ def simulate_inventory(conn, item_code: str, demand_pattern: List[int], lead_tim
             shortfall = demand - current_stock
             total_stockouts += shortfall
             current_stock = 0
-        record_event(conn, type('obj', (), {'event_day': day, 'item_code': item_code, 'quantity': demand, 'event_type': 'demand', 'note': f'Fulfilled {demand - shortfall}, stockout {shortfall}'}))
-
         sum_inventory += current_stock
 
         # review inventory and place order if below reorder point
@@ -66,17 +62,9 @@ def simulate_inventory(conn, item_code: str, demand_pattern: List[int], lead_tim
             order_qty = reorder_quantity(current_stock, policy.order_quantity)
             if order_qty > 0:
                 arrival_day = day + lead_time_pattern[day]
-                order_id = create_purchase_order(conn, type('obj', (), {
-                    'order_id': None,
-                    'item_code': item_code,
-                    'quantity': order_qty,
-                    'order_day': day,
-                    'arrival_day': arrival_day,
-                    'status': 'open'
-                }))
+                pending_orders.append({'quantity': order_qty, 'arrival_day': arrival_day})
                 orders_placed += 1
                 order_quantities.append(order_qty)
-                record_event(conn, type('obj', (), {'event_day': day, 'item_code': item_code, 'quantity': order_qty, 'event_type': 'order', 'note': f'Placed order {order_id} arriving day {arrival_day}'}))
 
         results.append({
             'day': day,
