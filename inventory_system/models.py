@@ -58,3 +58,34 @@ class InventoryPolicy:
     safety_stock: float
     lead_time_days: float
     review_period: int = 1
+
+
+@dataclass
+class Supplier:
+    supplier_id: int
+    supplier_name: str
+    contact_person: str = ''
+    phone: str = ''
+    email: str = ''
+    address: str = ''
+    lead_time_avg: int = 0
+    reliability_score: float = 0.0
+
+
+@dataclass
+class StockAlert:
+    alert_id: int
+    item_code: str
+    alert_type: str  # 'CRITICAL', 'WARNING', 'LOW_STOCK'
+    message: str
+    created_at: str
+    is_resolved: bool = False
+
+
+@dataclass
+class ABCAnalysis:
+    item_code: str
+    description: str
+    annual_value: float
+    percentage_of_total: float
+    category: str  # 'A', 'B', 'C'

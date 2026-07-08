@@ -13,6 +13,13 @@ from inventory_system.database import (
     record_event,
     get_recent_events,
     delete_item,
+    add_supplier,
+    get_all_suppliers,
+    update_warehouse_stock,
+    get_warehouse_stock,
+    create_alert,
+    get_active_alerts,
+    resolve_alert,
 )
 from inventory_system.models import InventoryEvent, InventoryItem
 from inventory_system.forecast import forecast_demand, forecast_next
@@ -117,6 +124,18 @@ def init_db_file():
                 item.annual_demand / 365.0, item.lead_time_days, item.safety_stock
             ), 1)
             add_item(conn, item)
+        
+        # Add sample suppliers
+        SAMPLE_SUPPLIERS = [
+            ('Global Steel Industries', 'John Smith', '+1-555-0101', 'john@globalsteel.com', 'Pittsburgh, PA'),
+            ('Pacific Polymers Ltd', 'Sarah Chen', '+1-555-0102', 'sarah@pacificpolymers.com', 'Los Angeles, CA'),
+            ('Natural Rubber Co', 'Miguel Santos', '+1-555-0103', 'miguel@naturalrubber.com', 'Houston, TX'),
+            ('Precision Components Inc', 'Emma Wilson', '+1-555-0104', 'emma@precisioncomp.com', 'Chicago, IL'),
+        ]
+        
+        for supplier_name, contact, phone, email, address in SAMPLE_SUPPLIERS:
+            add_supplier(conn, supplier_name, contact, phone, email, address)
+        
         conn.close()
 
 def get_db():
@@ -509,6 +528,226 @@ def compare_items():
         })
     
     return jsonify({'comparison': comparison_data})
+
+
+# =============== NEW FEATURE ENDPOINTS ===============
+
+@app.route('/api/abc-analysis')
+def abc_analysis():
+    """Perform ABC analysis on inventory items"""
+    db = get_db()
+    items = get_all_items(db)
+    
+    # Calculate annual values
+    item_values = []
+    total_value = 0
+    
+    for item in items:
+        annual_value = item.current_stock * item.unit_cost
+        item_values.append({
+            'item_code': item.item_code,
+            'description': item.description,
+            'annual_value': annual_value,
+            'current_stock': item.current_stock,
+            'unit_cost': item.unit_cost,
+        })
+        total_value += annual_value
+    
+    # Sort by value (highest first)
+    item_values.sort(key=lambda x: x['annual_value'], reverse=True)
+    
+    # Assign ABC categories (A: 80%, B: 15%, C: 5%)
+    a_threshold = total_value * 0.80
+    b_threshold = total_value * 0.95
+    
+    running_total = 0
+    abc_items = []
+    
+    for item in item_values:
+        running_total += item['annual_value']
+        if running_total <= a_threshold:
+            category = 'A'
+        elif running_total <= b_threshold:
+            category = 'B'
+        else:
+            category = 'C'
+        
+        abc_items.append({
+            'item_code': item['item_code'],
+            'description': item['description'],
+            'annual_value': round(item['annual_value'], 2),
+            'percentage': round((item['annual_value'] / total_value * 100), 2),
+            'category': category,
+        })
+    
+    return jsonify({
+        'total_inventory_value': round(total_value, 2),
+        'analysis': abc_items,
+        'summary': {
+            'a_items': len([i for i in abc_items if i['category'] == 'A']),
+            'b_items': len([i for i in abc_items if i['category'] == 'B']),
+            'c_items': len([i for i in abc_items if i['category'] == 'C']),
+        }
+    })
+
+
+@app.route('/api/suppliers')
+def get_suppliers():
+    """Get all suppliers"""
+    db = get_db()
+    suppliers = get_all_suppliers(db)
+    return jsonify({'suppliers': suppliers})
+
+
+@app.route('/api/suppliers', methods=['POST'])
+def add_new_supplier():
+    """Add a new supplier"""
+    data = request.get_json(silent=True) or {}
+    
+    supplier_name = str(data.get('supplier_name', '')).strip()
+    if not supplier_name:
+        return jsonify({'error': 'Supplier name is required'}), 400
+    
+    db = get_db()
+    supplier_id = add_supplier(
+        db,
+        supplier_name,
+        str(data.get('contact_person', '')).strip(),
+        str(data.get('phone', '')).strip(),
+        str(data.get('email', '')).strip(),
+        str(data.get('address', '')).strip()
+    )
+    
+    return jsonify({
+        'message': 'Supplier added successfully',
+        'supplier_id': supplier_id
+    }), 201
+
+
+@app.route('/api/alerts')
+def get_stock_alerts():
+    """Get all active stock alerts"""
+    db = get_db()
+    alerts = get_active_alerts(db)
+    
+    # Check for critical items and create alerts if not already present
+    items = get_all_items(db)
+    existing_codes = {alert['item_code'] for alert in alerts}
+    
+    for item in items:
+        if item.current_stock < item.reorder_point and item.item_code not in existing_codes:
+            create_alert(db, item.item_code, 'CRITICAL', 
+                        f'{item.item_code}: Stock level ({item.current_stock}) below reorder point ({item.reorder_point})')
+    
+    alerts = get_active_alerts(db)
+    return jsonify({'alerts': alerts, 'total': len(alerts)})
+
+
+@app.route('/api/alerts/<int:alert_id>/resolve', methods=['POST'])
+def resolve_stock_alert(alert_id):
+    """Mark an alert as resolved"""
+    db = get_db()
+    resolve_alert(db, alert_id)
+    return jsonify({'message': 'Alert resolved'})
+
+
+@app.route('/api/warehouse-transfer', methods=['POST'])
+def warehouse_transfer():
+    """Transfer inventory between warehouses"""
+    data = request.get_json(silent=True) or {}
+    
+    item_code = str(data.get('item_code', '')).strip().upper()
+    from_warehouse = str(data.get('from_warehouse', '')).strip()
+    to_warehouse = str(data.get('to_warehouse', '')).strip()
+    quantity = int(data.get('quantity', 0))
+    
+    if not all([item_code, from_warehouse, to_warehouse, quantity > 0]):
+        return jsonify({'error': 'Invalid transfer parameters'}), 400
+    
+    if from_warehouse not in WAREHOUSES or to_warehouse not in WAREHOUSES:
+        return jsonify({'error': 'Invalid warehouse'}), 400
+    
+    db = get_db()
+    item = get_item(db, item_code)
+    if not item:
+        return jsonify({'error': 'Item not found'}), 404
+    
+    # Record transfer as events
+    record_event(db, InventoryEvent(
+        event_day=int(datetime.now().timestamp()),
+        item_code=item_code,
+        quantity=quantity,
+        event_type='transfer_out',
+        note=f'Transfer from {from_warehouse} to {to_warehouse}'
+    ))
+    
+    record_event(db, InventoryEvent(
+        event_day=int(datetime.now().timestamp()),
+        item_code=item_code,
+        quantity=quantity,
+        event_type='transfer_in',
+        note=f'Transfer from {from_warehouse} to {to_warehouse}'
+    ))
+    
+    return jsonify({
+        'message': 'Transfer completed successfully',
+        'item_code': item_code,
+        'from_warehouse': from_warehouse,
+        'to_warehouse': to_warehouse,
+        'quantity': quantity
+    })
+
+
+@app.route('/api/purchase-orders')
+def get_purchase_orders():
+    """Get all purchase orders"""
+    db = get_db()
+    rows = db.execute('SELECT order_id, item_code, quantity, order_day, arrival_day, status FROM purchase_orders ORDER BY order_id DESC').fetchall()
+    
+    orders = []
+    for row in rows:
+        orders.append({
+            'order_id': row[0],
+            'item_code': row[1],
+            'quantity': row[2],
+            'order_day': row[3],
+            'arrival_day': row[4],
+            'status': row[5],
+        })
+    
+    return jsonify({'purchase_orders': orders})
+
+
+@app.route('/api/purchase-orders', methods=['POST'])
+def create_purchase_order_api():
+    """Create a new purchase order"""
+    data = request.get_json(silent=True) or {}
+    
+    item_code = str(data.get('item_code', '')).strip().upper()
+    quantity = int(data.get('quantity', 0))
+    arrival_day = int(data.get('arrival_day', 0))
+    
+    if not item_code or quantity <= 0:
+        return jsonify({'error': 'Invalid purchase order data'}), 400
+    
+    db = get_db()
+    item = get_item(db, item_code)
+    if not item:
+        return jsonify({'error': 'Item not found'}), 404
+    
+    cursor = db.execute(
+        'INSERT INTO purchase_orders (item_code, quantity, order_day, arrival_day, status) VALUES (?, ?, ?, ?, ?)',
+        (item_code, quantity, int(datetime.now().timestamp()), arrival_day, 'open')
+    )
+    db.commit()
+    
+    return jsonify({
+        'message': 'Purchase order created',
+        'order_id': cursor.lastrowid,
+        'item_code': item_code,
+        'quantity': quantity
+    }), 201
+
 
 if __name__ == '__main__':
     init_db_file()

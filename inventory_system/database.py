@@ -40,12 +40,51 @@ CREATE TABLE IF NOT EXISTS inventory_events (
 );
 '''
 
+CREATE_SUPPLIER_SQL = '''
+CREATE TABLE IF NOT EXISTS suppliers (
+    supplier_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    supplier_name TEXT UNIQUE NOT NULL,
+    contact_person TEXT,
+    phone TEXT,
+    email TEXT,
+    address TEXT,
+    lead_time_avg INTEGER,
+    reliability_score REAL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+'''
+
+CREATE_WAREHOUSE_STOCK_SQL = '''
+CREATE TABLE IF NOT EXISTS warehouse_stock (
+    warehouse_stock_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_code TEXT,
+    warehouse_id TEXT,
+    quantity INTEGER,
+    UNIQUE(item_code, warehouse_id)
+);
+'''
+
+CREATE_ALERTS_SQL = '''
+CREATE TABLE IF NOT EXISTS stock_alerts (
+    alert_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_code TEXT,
+    alert_type TEXT,
+    message TEXT,
+    is_resolved INTEGER DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    resolved_at TIMESTAMP
+);
+'''
+
 
 def init_db(db_path: str = ':memory:') -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.execute(CREATE_ITEM_SQL)
     conn.execute(CREATE_PO_SQL)
     conn.execute(CREATE_EVENT_SQL)
+    conn.execute(CREATE_SUPPLIER_SQL)
+    conn.execute(CREATE_WAREHOUSE_STOCK_SQL)
+    conn.execute(CREATE_ALERTS_SQL)
     conn.commit()
     return conn
 
@@ -177,3 +216,76 @@ def receive_orders(conn: sqlite3.Connection, current_day: int) -> List[PurchaseO
         conn.execute('UPDATE purchase_orders SET status = ? WHERE order_id = ?', ('received', row[0]))
     conn.commit()
     return orders
+
+
+# Supplier Management Functions
+def add_supplier(conn: sqlite3.Connection, supplier_name: str, contact_person: str = '', phone: str = '', email: str = '', address: str = '') -> int:
+    cursor = conn.execute(
+        'INSERT INTO suppliers (supplier_name, contact_person, phone, email, address, lead_time_avg, reliability_score) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        (supplier_name, contact_person, phone, email, address, 0, 0.0)
+    )
+    conn.commit()
+    return cursor.lastrowid
+
+
+def get_all_suppliers(conn: sqlite3.Connection) -> List[dict]:
+    rows = conn.execute('SELECT * FROM suppliers ORDER BY supplier_name').fetchall()
+    return [
+        {
+            'supplier_id': row[0],
+            'supplier_name': row[1],
+            'contact_person': row[2],
+            'phone': row[3],
+            'email': row[4],
+            'address': row[5],
+            'lead_time_avg': row[6],
+            'reliability_score': row[7],
+        }
+        for row in rows
+    ]
+
+
+# Warehouse Stock Management Functions
+def update_warehouse_stock(conn: sqlite3.Connection, item_code: str, warehouse_id: str, quantity: int) -> None:
+    conn.execute(
+        'INSERT OR REPLACE INTO warehouse_stock (item_code, warehouse_id, quantity) VALUES (?, ?, ?)',
+        (item_code, warehouse_id, quantity)
+    )
+    conn.commit()
+
+
+def get_warehouse_stock(conn: sqlite3.Connection, item_code: str) -> dict:
+    rows = conn.execute('SELECT warehouse_id, quantity FROM warehouse_stock WHERE item_code = ?', (item_code,)).fetchall()
+    return {row[0]: row[1] for row in rows}
+
+
+# Stock Alerts Functions
+def create_alert(conn: sqlite3.Connection, item_code: str, alert_type: str, message: str) -> None:
+    conn.execute(
+        'INSERT INTO stock_alerts (item_code, alert_type, message) VALUES (?, ?, ?)',
+        (item_code, alert_type, message)
+    )
+    conn.commit()
+
+
+def get_active_alerts(conn: sqlite3.Connection) -> List[dict]:
+    rows = conn.execute('SELECT alert_id, item_code, alert_type, message, created_at FROM stock_alerts WHERE is_resolved = 0 ORDER BY created_at DESC').fetchall()
+    return [
+        {
+            'alert_id': row[0],
+            'item_code': row[1],
+            'alert_type': row[2],
+            'message': row[3],
+            'created_at': row[4],
+        }
+        for row in rows
+    ]
+
+
+def resolve_alert(conn: sqlite3.Connection, alert_id: int) -> None:
+    from datetime import datetime
+    conn.execute(
+        'UPDATE stock_alerts SET is_resolved = 1, resolved_at = ? WHERE alert_id = ?',
+        (datetime.now().isoformat(), alert_id)
+    )
+    conn.commit()
